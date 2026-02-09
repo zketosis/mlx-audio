@@ -1,4 +1,5 @@
 # MLX-Audio
+# mlx-community/Qwen3-ASR-1.7B-8bit
 
 The best audio processing library built on Apple's MLX framework, providing fast and efficient text-to-speech (TTS), speech-to-text (STT), and speech-to-speech (STS) on Apple Silicon.
 
@@ -375,6 +376,8 @@ MLX-Audio includes a modern web interface and OpenAI-compatible API.
 ### Starting the Server
 
 ```bash
+#setup the venv. 
+source venv/bin/activate        
 # Start API server
 mlx_audio.server --host 0.0.0.0 --port 8000
 

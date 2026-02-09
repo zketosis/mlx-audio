@@ -13,6 +13,7 @@ import io
 import json
 import os
 import subprocess
+import threading
 import time
 import webbrowser
 from dataclasses import asdict, is_dataclass
@@ -96,6 +97,11 @@ class ModelProvider:
 
 
 app = FastAPI()
+
+# Lock to prevent concurrent GPU access (MLX Metal race condition)
+# Using threading.Lock instead of asyncio.Semaphore because MLX operations
+# are synchronous and generators need the lock to persist across yields
+request_lock = threading.Lock()
 
 
 def int_or_float(value):
@@ -280,36 +286,38 @@ async def generate_audio(model, payload: SpeechRequest):
             ref_audio, sample_rate=model.sample_rate, volume_normalize=normalize
         )
 
-    for result in model.generate(
-        payload.input,
-        voice=payload.voice,
-        speed=payload.speed,
-        gender=payload.gender,
-        pitch=payload.pitch,
-        instruct=payload.instruct,
-        lang_code=payload.lang_code,
-        ref_audio=ref_audio,
-        ref_text=payload.ref_text,
-        temperature=payload.temperature,
-        top_p=payload.top_p,
-        top_k=payload.top_k,
-        repetition_penalty=payload.repetition_penalty,
-        stream=payload.stream,
-        streaming_interval=payload.streaming_interval,
-        max_tokens=payload.max_tokens,
-        verbose=payload.verbose,
-    ):
+    # Acquire lock before GPU operations
+    with request_lock:
+        for result in model.generate(
+            payload.input,
+            voice=payload.voice,
+            speed=payload.speed,
+            gender=payload.gender,
+            pitch=payload.pitch,
+            instruct=payload.instruct,
+            lang_code=payload.lang_code,
+            ref_audio=ref_audio,
+            ref_text=payload.ref_text,
+            temperature=payload.temperature,
+            top_p=payload.top_p,
+            top_k=payload.top_k,
+            repetition_penalty=payload.repetition_penalty,
+            stream=payload.stream,
+            streaming_interval=payload.streaming_interval,
+            max_tokens=payload.max_tokens,
+            verbose=payload.verbose,
+        ):
 
-        if payload.stream:
-            buffer = io.BytesIO()
-            audio_write(
-                buffer, result.audio, result.sample_rate, format=payload.response_format
-            )
-            yield buffer.getvalue()
-        else:
-            audio_chunks.append(result.audio)
-            if sample_rate is None:
-                sample_rate = result.sample_rate
+            if payload.stream:
+                buffer = io.BytesIO()
+                audio_write(
+                    buffer, result.audio, result.sample_rate, format=payload.response_format
+                )
+                yield buffer.getvalue()
+            else:
+                audio_chunks.append(result.audio)
+                if sample_rate is None:
+                    sample_rate = result.sample_rate
 
     if payload.stream:
         return
@@ -339,30 +347,32 @@ async def tts_speech(payload: SpeechRequest):
 def generate_transcription_stream(stt_model, tmp_path: str, gen_kwargs: dict):
     """Generator that yields transcription chunks and cleans up temp file."""
     try:
-        # Call generate with stream=True (models handle streaming internally)
-        result = stt_model.generate(tmp_path, **gen_kwargs)
+        # Acquire lock before GPU operations
+        with request_lock:
+            # Call generate with stream=True (models handle streaming internally)
+            result = stt_model.generate(tmp_path, **gen_kwargs)
 
-        # Check if result is a generator (streaming mode)
-        if hasattr(result, "__iter__") and hasattr(result, "__next__"):
-            accumulated_text = ""
-            for chunk in result:
-                # Handle different chunk types (string tokens vs structured chunks)
-                if isinstance(chunk, str):
-                    accumulated_text += chunk
-                    chunk_data = {"text": chunk, "accumulated": accumulated_text}
-                else:
-                    # Structured chunk (e.g., Whisper streaming)
-                    chunk_data = {
-                        "text": chunk.text,
-                        "start": getattr(chunk, "start_time", None),
-                        "end": getattr(chunk, "end_time", None),
-                        "is_final": getattr(chunk, "is_final", None),
-                        "language": getattr(chunk, "language", None),
-                    }
-                yield json.dumps(sanitize_for_json(chunk_data)) + "\n"
-        else:
-            # Not a generator, yield the full result
-            yield json.dumps(sanitize_for_json(result)) + "\n"
+            # Check if result is a generator (streaming mode)
+            if hasattr(result, "__iter__") and hasattr(result, "__next__"):
+                accumulated_text = ""
+                for chunk in result:
+                    # Handle different chunk types (string tokens vs structured chunks)
+                    if isinstance(chunk, str):
+                        accumulated_text += chunk
+                        chunk_data = {"text": chunk, "accumulated": accumulated_text}
+                    else:
+                        # Structured chunk (e.g., Whisper streaming)
+                        chunk_data = {
+                            "text": chunk.text,
+                            "start": getattr(chunk, "start_time", None),
+                            "end": getattr(chunk, "end_time", None),
+                            "is_final": getattr(chunk, "is_final", None),
+                            "language": getattr(chunk, "language", None),
+                        }
+                    yield json.dumps(sanitize_for_json(chunk_data)) + "\n"
+            else:
+                # Not a generator, yield the full result
+                yield json.dumps(sanitize_for_json(result)) + "\n"
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
